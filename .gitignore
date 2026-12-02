@@ -1,0 +1,28 @@
+# Credenciais e configuração local (nunca publicar)
+appsettings.json
+*.local.json
+
+# Binários e saídas de build geradas (raiz e publish)
+bin/
+obj/
+publish/
+runtimes/
+*.dll
+*.exe
+*.pdb
+*.deps.json
+*.runtimeconfig.json
+
+# Saída gerada pelo app com o esquema do banco
+uml/
+
+# Visual Studio / Rider / Cursor
+.vs/
+.idea/
+*.user
+*.suo
+.cursor/
+
+# NuGet
+*.nupkg
+packages/
