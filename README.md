@@ -87,4 +87,4 @@ src/dbMapper.Desktop/
 
 ## Licença
 
-Defina a licença antes de aceitar contribuições. Sem uma licença explícita, o código fica protegido por direitos autorais padrão.
+Este projeto é distribuído sob a [licença MIT](LICENSE).
