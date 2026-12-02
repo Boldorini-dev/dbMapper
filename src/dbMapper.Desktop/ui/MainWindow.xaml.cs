@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -6,7 +7,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using Microsoft.Win32;
 using dbMapper.Data;
 using dbMapper.Services;
@@ -15,12 +15,6 @@ namespace dbMapper.UI;
 
 public partial class MainWindow : Window
 {
-    private const double NodeWidth = 340.0;
-    private const double HeaderHeight = 36.0;
-    private const double ColumnsTopPadding = 6.0;
-    private const double ColumnsBottomPadding = 8.0;
-    private const double RowHeight = 24.0;
-
     private sealed record ExportConfig
     {
         public string? Provider { get; init; }
@@ -36,68 +30,21 @@ public partial class MainWindow : Window
         public string? PgDumpPath { get; init; }
     }
 
-    private sealed class ConnectorVisual
-    {
-        public string FromTable { get; }
-        public string FromColumn { get; }
-        public string ToTable { get; }
-        public string ToColumn { get; }
-        public System.Windows.Shapes.Path CurvePath { get; }
-        public Polygon ArrowHead { get; }
-        public Ellipse StartDot { get; }
-        public Ellipse EndDot { get; }
-
-        public ConnectorVisual(
-            string fromTable,
-            string fromColumn,
-            string toTable,
-            string toColumn,
-            System.Windows.Shapes.Path curvePath,
-            Polygon arrowHead,
-            Ellipse startDot,
-            Ellipse endDot)
-        {
-            FromTable = fromTable;
-            FromColumn = fromColumn;
-            ToTable = toTable;
-            ToColumn = toColumn;
-            CurvePath = curvePath;
-            ArrowHead = arrowHead;
-            StartDot = startDot;
-            EndDot = endDot;
-        }
-    }
-
-    private readonly Dictionary<string, Border> _nodeBorders = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Point> _nodePositions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<(string Table, string Column), double> _columnYOffsets = new();
-    private readonly List<ConnectorVisual> _connectors = new();
     private readonly HashSet<string> _selectedTableNames = new(StringComparer.OrdinalIgnoreCase);
-
     private List<TableInfo> _allTables = new();
     private List<TableInfo> _lastTables = new();
     private string? _lastUmlCode;
     private string? _lastOutputFolder;
 
-    private Border? _draggingNode;
-    private Point _dragStartMouseWorld;
-    private Point _dragStartNode;
-    private int _topZIndex = 10;
-
-    private bool _isPanning;
-    private Point _panStartScreen;
-    private double _panStartX;
-    private double _panStartY;
-    private bool _spacePressed;
     private bool _isUpdatingSelectAllState;
     private bool _isLoadingExportUi;
 
-    private readonly ScaleTransform _zoomTransform = new(1.0, 1.0);
-    private readonly TranslateTransform _panTransform = new(0.0, 0.0);
-    private double _zoomLevel = 1.0;
-
-    private static readonly SolidColorBrush DefaultConnectorBrush = new(Color.FromRgb(96, 165, 250));
-    private static readonly SolidColorBrush HighlightConnectorBrush = new(Color.FromRgb(251, 191, 36));
+    // Data & Query tab state
+    private int _currentPage = 1;
+    private long _totalRows = -1;
+    private string? _activeBrowseTable;
+    private CancellationTokenSource? _queryCts;
+    private DataTable? _lastQueryData;
 
     private static readonly string ExportSettingsFilePath = System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -108,10 +55,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        var group = new TransformGroup();
-        group.Children.Add(_zoomTransform);
-        group.Children.Add(_panTransform);
-        DiagramWorld.RenderTransform = group;
+        SchemaCanvas.ZoomChanged += z => ZoomText.Text = $"{(int)Math.Round(z * 100)}%";
+        SchemaCanvas.QuerySelectionChanged += UpdateMapSelectionBar;
+        SchemaCanvas.TableDoubleClicked += OnMapTableDoubleClicked;
 
         PreviewKeyDown += OnWindowPreviewKeyDown;
         PreviewKeyUp += OnWindowPreviewKeyUp;
@@ -144,15 +90,18 @@ public partial class MainWindow : Window
 
             RefreshProviderBadge();
 
+            var sw = Stopwatch.StartNew();
             List<TableInfo> tables = await Task.Run(() =>
             {
                 var reader = new DbSchemaReader(config.Provider, connStr);
                 return reader.GetTables();
             });
+            sw.Stop();
 
             _allTables = tables;
             InitializeOrKeepSelection();
             RenderTableSelectionList();
+            PopulateQueryTableDropdown();
 
             var selectedTables = BuildSelectedTables();
             var umlGen = new PlantUmlGenerator();
@@ -169,10 +118,10 @@ public partial class MainWindow : Window
             _lastOutputFolder = umlDir;
             UmlOutputTextBox.Text = umlCode;
 
-            RenderSchemaMap(selectedTables);
-            FitToView();
+            SchemaCanvas.SetTables(selectedTables);
+            SchemaCanvas.FitToView();
 
-            StatusText.Text = $"Mapa gerado ({config.Provider.ToDisplayName()}) com {selectedTables.Count} tabela(s) e {_connectors.Count} relacionamento(s).";
+            StatusText.Text = $"Mapa gerado ({config.Provider.ToDisplayName()}) com {selectedTables.Count} tabela(s) e {SchemaCanvas.EdgeCount} relacionamento(s) em {sw.ElapsedMilliseconds} ms.";
             StatusBadgeText.Text = "Sucesso";
         }
         catch (Exception ex)
@@ -186,634 +135,324 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RenderSchemaMap(List<TableInfo> tables)
+    private void PopulateQueryTableDropdown()
     {
-        NodeCanvas.Children.Clear();
-        ConnectorCanvas.Children.Clear();
-        _nodeBorders.Clear();
-        _columnYOffsets.Clear();
-        _connectors.Clear();
+        var current = QueryTableComboBox.SelectedItem as string;
+        QueryTableComboBox.Items.Clear();
+        foreach (var t in _allTables.OrderBy(t => t.Name))
+            QueryTableComboBox.Items.Add(t.Name);
 
-        if (tables.Count == 0)
-            return;
-
-        int cols = Math.Clamp((int)Math.Ceiling(Math.Sqrt(tables.Count)), 2, 6);
-        double[] colHeights = Enumerable.Repeat(40.0, cols).ToArray();
-        double colSpacing = NodeWidth + 90.0;
-        double rowGap = 48.0;
-
-        var ordered = tables
-            .OrderByDescending(t => t.ForeignKeys.Count + tables.Count(x => x.ForeignKeys.Any(fk => string.Equals(fk.ReferencedTable, t.Name, StringComparison.OrdinalIgnoreCase))))
-            .ThenBy(t => t.Name)
-            .ToList();
-
-        foreach (var table in ordered)
-        {
-            int bestCol = 0;
-            for (int i = 1; i < cols; i++)
-            {
-                if (colHeights[i] < colHeights[bestCol])
-                    bestCol = i;
-            }
-
-            double x = 40.0 + bestCol * colSpacing;
-            double y = colHeights[bestCol];
-
-            if (_nodePositions.TryGetValue(table.Name, out var saved))
-            {
-                x = saved.X;
-                y = saved.Y;
-            }
-
-            var border = CreateTableNode(table);
-            NodeCanvas.Children.Add(border);
-            Canvas.SetLeft(border, x);
-            Canvas.SetTop(border, y);
-            Panel.SetZIndex(border, 1);
-
-            _nodeBorders[table.Name] = border;
-            _nodePositions[table.Name] = new Point(x, y);
-
-            colHeights[bestCol] = y + border.Height + rowGap;
-        }
-
-        // Create column-to-column connectors
-        foreach (var table in tables)
-        {
-            foreach (var fk in table.ForeignKeys)
-            {
-                if (!_nodeBorders.ContainsKey(fk.ReferencedTable))
-                    continue;
-
-                var path = new System.Windows.Shapes.Path
-                {
-                    Stroke = DefaultConnectorBrush,
-                    StrokeThickness = 2.0,
-                    Fill = Brushes.Transparent,
-                    StrokeLineJoin = PenLineJoin.Round,
-                    Cursor = Cursors.Hand,
-                    ToolTip = $"{table.Name}.{fk.ColumnName}  →  {fk.ReferencedTable}.{fk.ReferencedColumn}"
-                };
-
-                var arrow = new Polygon
-                {
-                    Fill = DefaultConnectorBrush,
-                    IsHitTestVisible = false
-                };
-
-                var startDot = new Ellipse
-                {
-                    Width = 7,
-                    Height = 7,
-                    Fill = DefaultConnectorBrush,
-                    IsHitTestVisible = false
-                };
-
-                var endDot = new Ellipse
-                {
-                    Width = 7,
-                    Height = 7,
-                    Fill = DefaultConnectorBrush,
-                    IsHitTestVisible = false
-                };
-
-                var connector = new ConnectorVisual(
-                    table.Name,
-                    fk.ColumnName,
-                    fk.ReferencedTable,
-                    fk.ReferencedColumn,
-                    path,
-                    arrow,
-                    startDot,
-                    endDot);
-
-                path.MouseEnter += (_, _) => HighlightConnector(connector, true);
-                path.MouseLeave += (_, _) => HighlightConnector(connector, false);
-
-                ConnectorCanvas.Children.Add(path);
-                ConnectorCanvas.Children.Add(arrow);
-                ConnectorCanvas.Children.Add(startDot);
-                ConnectorCanvas.Children.Add(endDot);
-                _connectors.Add(connector);
-            }
-        }
-
-        UpdateAllConnectors();
+        if (current != null && QueryTableComboBox.Items.Contains(current))
+            QueryTableComboBox.SelectedItem = current;
+        else if (QueryTableComboBox.Items.Count > 0)
+            QueryTableComboBox.SelectedIndex = 0;
     }
 
-    private static void HighlightConnector(ConnectorVisual connector, bool highlight)
+    private void UpdateMapSelectionBar()
     {
-        var brush = highlight ? HighlightConnectorBrush : DefaultConnectorBrush;
-        connector.CurvePath.Stroke = brush;
-        connector.CurvePath.StrokeThickness = highlight ? 3.2 : 2.0;
-        connector.ArrowHead.Fill = brush;
-        connector.StartDot.Fill = brush;
-        connector.EndDot.Fill = brush;
-        Panel.SetZIndex(connector.CurvePath, highlight ? 50 : 1);
-        Panel.SetZIndex(connector.ArrowHead, highlight ? 51 : 2);
-    }
-
-    private Border CreateTableNode(TableInfo table)
-    {
-        int rowCount = Math.Max(table.Columns.Count, 1);
-        double totalHeight = HeaderHeight + ColumnsTopPadding + rowCount * RowHeight + ColumnsBottomPadding;
-
-        var border = new Border
+        int colCount = SchemaCanvas.GetSelectedColumnCount();
+        int tableCount = SchemaCanvas.GetSelectedTableCount();
+        if (colCount > 0)
         {
-            Width = NodeWidth,
-            Height = totalHeight,
-            Background = new SolidColorBrush(Color.FromRgb(17, 24, 39)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(55, 65, 81)),
-            BorderThickness = new Thickness(1.2),
-            CornerRadius = new CornerRadius(8),
-            Tag = table.Name,
-            Cursor = Cursors.Hand
-        };
-
-        var rootStack = new StackPanel();
-
-        var header = new Border
-        {
-            Height = HeaderHeight,
-            Background = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
-            CornerRadius = new CornerRadius(7, 7, 0, 0),
-            Padding = new Thickness(10, 0, 10, 0),
-            Child = new TextBlock
-            {
-                Text = table.Name,
-                Foreground = Brushes.White,
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 13.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            }
-        };
-        rootStack.Children.Add(header);
-
-        var colsStack = new StackPanel
-        {
-            Margin = new Thickness(0, ColumnsTopPadding, 0, ColumnsBottomPadding)
-        };
-
-        if (table.Columns.Count == 0)
-        {
-            colsStack.Children.Add(new TextBlock
-            {
-                Height = RowHeight,
-                Text = "(sem colunas)",
-                Foreground = new SolidColorBrush(Color.FromRgb(156, 163, 175)),
-                FontStyle = FontStyles.Italic,
-                Margin = new Thickness(10, 0, 10, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            });
+            MapSelectionSummaryText.Text = $"{tableCount} tabela(s), {colCount} coluna(s) selecionada(s)";
+            MapSelectionBar.Visibility = Visibility.Visible;
         }
         else
         {
-            for (int i = 0; i < table.Columns.Count; i++)
-            {
-                var col = table.Columns[i];
-                double yCenter = HeaderHeight + ColumnsTopPadding + i * RowHeight + RowHeight / 2.0;
-                _columnYOffsets[(table.Name.ToLowerInvariant(), col.Name.ToLowerInvariant())] = yCenter;
-
-                var rowBorder = new Border
-                {
-                    Height = RowHeight,
-                    Padding = new Thickness(10, 0, 10, 0),
-                    Background = i % 2 == 1
-                        ? new SolidColorBrush(Color.FromArgb(24, 255, 255, 255))
-                        : Brushes.Transparent
-                };
-
-                string badge = col.IsPrimaryKey && col.IsForeignKey ? "[PK/FK] "
-                    : col.IsPrimaryKey ? "[PK] "
-                    : col.IsForeignKey ? "[FK] "
-                    : string.Empty;
-
-                var fg = col.IsPrimaryKey
-                    ? new SolidColorBrush(Color.FromRgb(253, 224, 71))
-                    : col.IsForeignKey
-                        ? new SolidColorBrush(Color.FromRgb(147, 197, 253))
-                        : new SolidColorBrush(Color.FromRgb(229, 231, 235));
-
-                var rowGrid = new Grid();
-                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var nameText = new TextBlock
-                {
-                    Text = badge + col.Name,
-                    Foreground = fg,
-                    FontFamily = new FontFamily("Consolas"),
-                    FontSize = 12,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                };
-                Grid.SetColumn(nameText, 0);
-
-                var typeText = new TextBlock
-                {
-                    Text = col.DataType,
-                    Foreground = new SolidColorBrush(Color.FromRgb(156, 163, 175)),
-                    FontFamily = new FontFamily("Consolas"),
-                    FontSize = 11,
-                    Margin = new Thickness(8, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                Grid.SetColumn(typeText, 1);
-
-                rowGrid.Children.Add(nameText);
-                rowGrid.Children.Add(typeText);
-                rowBorder.Child = rowGrid;
-
-                if (col.IsForeignKey)
-                {
-                    rowBorder.ToolTip = $"FK: {table.Name}.{col.Name} → {col.ReferencesTable}.{col.ReferencesColumn}";
-                }
-
-                colsStack.Children.Add(rowBorder);
-            }
-        }
-
-        rootStack.Children.Add(colsStack);
-        border.Child = rootStack;
-
-        border.MouseLeftButtonDown += OnNodeMouseDown;
-        border.MouseMove += OnNodeMouseMove;
-        border.MouseLeftButtonUp += OnNodeMouseUp;
-
-        return border;
-    }
-
-    private double GetColumnYOffset(string tableName, string columnName, Border nodeBorder)
-    {
-        if (_columnYOffsets.TryGetValue((tableName.ToLowerInvariant(), columnName.ToLowerInvariant()), out double offset))
-            return offset;
-
-        return nodeBorder.Height / 2.0;
-    }
-
-    private void UpdateAllConnectors()
-    {
-        foreach (var connector in _connectors)
-            UpdateConnector(connector);
-    }
-
-    private void UpdateConnectorsForTable(string tableName)
-    {
-        foreach (var connector in _connectors)
-        {
-            if (string.Equals(connector.FromTable, tableName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(connector.ToTable, tableName, StringComparison.OrdinalIgnoreCase))
-            {
-                UpdateConnector(connector);
-            }
+            MapSelectionBar.Visibility = Visibility.Collapsed;
         }
     }
 
-    private void UpdateConnector(ConnectorVisual connector)
+    private void OnClearMapSelectionClick(object sender, RoutedEventArgs e)
     {
-        if (!_nodeBorders.TryGetValue(connector.FromTable, out var fromNode)
-            || !_nodeBorders.TryGetValue(connector.ToTable, out var toNode))
+        SchemaCanvas.ClearQuerySelection();
+    }
+
+    private async void OnMapTableDoubleClicked(TableInfo table)
+    {
+        if (!QueryTableComboBox.Items.Contains(table.Name))
+            QueryTableComboBox.Items.Add(table.Name);
+
+        QueryTableComboBox.SelectedItem = table.Name;
+        QuerySearchTextBox.Text = string.Empty;
+        MainTabControl.SelectedItem = DataQueryTab;
+        _currentPage = 1;
+        await RunBrowseTableAsync(table.Name);
+    }
+
+    // ==================== VISUAL QUERY BUILDER & DATA EXPLORER ====================
+
+    private int GetSelectedPageSize()
+    {
+        var text = (QueryPageSizeComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString();
+        return int.TryParse(text, out int val) ? val : 100;
+    }
+
+    private async void OnBuildQueryFromMapClick(object sender, RoutedEventArgs e)
+    {
+        var selection = SchemaCanvas.GetSelectedColumnsCopy();
+        if (selection.Count == 0)
         {
+            StatusText.Text = "Clique em colunas ou cabeçalhos de tabelas no Mapa Visual para montar uma consulta.";
             return;
         }
 
-        double fromLeft = Canvas.GetLeft(fromNode);
-        double fromTop = Canvas.GetTop(fromNode);
-        double toLeft = Canvas.GetLeft(toNode);
-        double toTop = Canvas.GetTop(toNode);
+        var config = DatabaseConfig.LoadFromAppSettings(ResolveAppSettingsPath());
+        int limit = GetSelectedPageSize();
+        string sql = QueryService.BuildSelectQueryFromSelection(config.Provider, _allTables, selection, limit);
+        QuerySqlTextBox.Text = sql;
+        MainTabControl.SelectedItem = DataQueryTab;
+        _activeBrowseTable = null;
+        UpdatePaginationButtons();
+        await RunCustomQueryAsync(sql);
+    }
 
-        double fromY = fromTop + GetColumnYOffset(connector.FromTable, connector.FromColumn, fromNode);
-        double toY = toTop + GetColumnYOffset(connector.ToTable, connector.ToColumn, toNode);
-
-        Point start;
-        Point end;
-        double dir; // +1 means left-to-right into target's left edge, -1 means right-to-left into target's right edge
-
-        if (string.Equals(connector.FromTable, connector.ToTable, StringComparison.OrdinalIgnoreCase))
+    private async void OnBrowseTableClick(object sender, RoutedEventArgs e)
+    {
+        if (QueryTableComboBox.SelectedItem is not string tableName)
         {
-            // Self-referencing FK: loop on the right side
-            start = new Point(fromLeft + fromNode.Width, fromY);
-            end = new Point(toLeft + toNode.Width, toY);
-            dir = -1;
-
-            double loopOffset = 55.0;
-            var fig = new PathFigure { StartPoint = start, IsClosed = false };
-            fig.Segments.Add(new BezierSegment(
-                new Point(start.X + loopOffset, start.Y),
-                new Point(end.X + loopOffset, end.Y),
-                end,
-                true));
-            connector.CurvePath.Data = new PathGeometry(new[] { fig });
+            QueryMetricsText.Text = "Gere o mapa primeiro para carregar a lista de tabelas.";
+            return;
         }
-        else
+        _currentPage = 1;
+        await RunBrowseTableAsync(tableName);
+    }
+
+    private async void OnQuerySearchKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && QueryTableComboBox.SelectedItem is string tableName)
         {
-            double fromCenterX = fromLeft + fromNode.Width / 2.0;
-            double toCenterX = toLeft + toNode.Width / 2.0;
+            _currentPage = 1;
+            await RunBrowseTableAsync(tableName);
+        }
+    }
 
-            if (fromCenterX <= toCenterX)
-            {
-                start = new Point(fromLeft + fromNode.Width, fromY);
-                end = new Point(toLeft, toY);
-                dir = 1;
-            }
-            else
-            {
-                start = new Point(fromLeft, fromY);
-                end = new Point(toLeft + toNode.Width, toY);
-                dir = -1;
-            }
+    private async void OnQueryPageSizeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || string.IsNullOrWhiteSpace(_activeBrowseTable))
+            return;
 
-            double dx = Math.Max(50.0, Math.Min(180.0, Math.Abs(end.X - start.X) * 0.45));
-            var c1 = new Point(start.X + dir * dx, start.Y);
-            var c2 = new Point(end.X - dir * dx, end.Y);
+        _currentPage = 1;
+        await RunBrowseTableAsync(_activeBrowseTable);
+    }
 
-            var fig = new PathFigure { StartPoint = start, IsClosed = false };
-            fig.Segments.Add(new BezierSegment(c1, c2, end, true));
-            connector.CurvePath.Data = new PathGeometry(new[] { fig });
+    private async void OnPrevPageClick(object sender, RoutedEventArgs e)
+    {
+        if (_currentPage > 1 && !string.IsNullOrWhiteSpace(_activeBrowseTable))
+        {
+            _currentPage--;
+            await RunBrowseTableAsync(_activeBrowseTable);
+        }
+    }
+
+    private async void OnNextPageClick(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_activeBrowseTable))
+        {
+            _currentPage++;
+            await RunBrowseTableAsync(_activeBrowseTable);
+        }
+    }
+
+    private async void OnExecuteCustomSqlClick(object sender, RoutedEventArgs e)
+    {
+        string sql = QuerySqlTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            QueryMetricsText.Text = "Digite ou gere uma consulta SQL.";
+            return;
+        }
+        _activeBrowseTable = null;
+        UpdatePaginationButtons();
+        await RunCustomQueryAsync(sql);
+    }
+
+    private void OnCancelQueryClick(object sender, RoutedEventArgs e)
+    {
+        _queryCts?.Cancel();
+    }
+
+    private async Task RunBrowseTableAsync(string tableName)
+    {
+        var table = _allTables.FirstOrDefault(t => string.Equals(t.Name, tableName, StringComparison.OrdinalIgnoreCase));
+        if (table == null)
+        {
+            QueryMetricsText.Text = $"Tabela '{tableName}' não encontrada.";
+            return;
         }
 
-        // Position anchor dots on the exact column edges
-        Canvas.SetLeft(connector.StartDot, start.X - 3.5);
-        Canvas.SetTop(connector.StartDot, start.Y - 3.5);
-        Canvas.SetLeft(connector.EndDot, end.X - 3.5);
-        Canvas.SetTop(connector.EndDot, end.Y - 3.5);
+        _queryCts?.Cancel();
+        _queryCts = new CancellationTokenSource();
+        var ct = _queryCts.Token;
 
-        // Arrowhead pointing horizontally into the target column
-        double arrowLen = 9.0;
-        double arrowHalfW = 4.5;
-        connector.ArrowHead.Points = new PointCollection
+        _activeBrowseTable = table.Name;
+        int pageSize = GetSelectedPageSize();
+        string search = QuerySearchTextBox.Text.Trim();
+
+        try
         {
-            end,
-            new Point(end.X - dir * arrowLen, end.Y - arrowHalfW),
-            new Point(end.X - dir * arrowLen, end.Y + arrowHalfW)
+            SetBusy(true, $"Consultando {table.Name} (página {_currentPage})...");
+            CancelQueryButton.IsEnabled = true;
+
+            var config = DatabaseConfig.LoadFromAppSettings(ResolveAppSettingsPath());
+            var service = new QueryService();
+            var result = await service.BrowseTableAsync(config, table, search, _currentPage, pageSize, ct);
+
+            _lastQueryData = result.Data;
+            _totalRows = result.TotalRows;
+            QuerySqlTextBox.Text = result.ExecutedSql;
+            QueryResultsGrid.ItemsSource = result.Data.DefaultView;
+
+            int totalPages = _totalRows > 0 ? (int)Math.Ceiling((double)_totalRows / pageSize) : 1;
+            PageInfoText.Text = $"Página {_currentPage} de {totalPages}";
+            QueryMetricsText.Text = $"{result.Data.Rows.Count} linha(s) exibida(s) • Total: {_totalRows:N0} • {result.ElapsedMs} ms";
+            StatusText.Text = $"Tabela {table.Name}: {result.Data.Rows.Count} de {_totalRows:N0} registro(s) em {result.ElapsedMs} ms.";
+            UpdatePaginationButtons();
+        }
+        catch (OperationCanceledException)
+        {
+            QueryMetricsText.Text = "Consulta cancelada pelo usuário.";
+        }
+        catch (Exception ex)
+        {
+            QueryMetricsText.Text = "Erro na consulta: " + ex.Message;
+            StatusText.Text = "Erro na consulta: " + ex.Message;
+        }
+        finally
+        {
+            CancelQueryButton.IsEnabled = false;
+            SetBusy(false, null);
+        }
+    }
+
+    private async Task RunCustomQueryAsync(string sql)
+    {
+        _queryCts?.Cancel();
+        _queryCts = new CancellationTokenSource();
+        var ct = _queryCts.Token;
+        int maxRows = GetSelectedPageSize();
+
+        try
+        {
+            SetBusy(true, "Executando consulta SQL...");
+            CancelQueryButton.IsEnabled = true;
+
+            var config = DatabaseConfig.LoadFromAppSettings(ResolveAppSettingsPath());
+            var service = new QueryService();
+            var result = await service.ExecuteCustomQueryAsync(config, sql, maxRows, ct);
+
+            _lastQueryData = result.Data;
+            _totalRows = result.TotalRows;
+            QueryResultsGrid.ItemsSource = result.Data.DefaultView;
+
+            PageInfoText.Text = "Consulta SQL";
+            QueryMetricsText.Text = $"{result.Data.Rows.Count} linha(s) retornada(s) (limite {maxRows}) • {result.ElapsedMs} ms";
+            StatusText.Text = $"Consulta executada em {result.ElapsedMs} ms ({result.Data.Rows.Count} linhas).";
+        }
+        catch (OperationCanceledException)
+        {
+            QueryMetricsText.Text = "Consulta cancelada pelo usuário.";
+        }
+        catch (Exception ex)
+        {
+            QueryMetricsText.Text = "Erro na consulta: " + ex.Message;
+            StatusText.Text = "Erro na consulta: " + ex.Message;
+        }
+        finally
+        {
+            CancelQueryButton.IsEnabled = false;
+            SetBusy(false, null);
+        }
+    }
+
+    private void UpdatePaginationButtons()
+    {
+        if (string.IsNullOrWhiteSpace(_activeBrowseTable))
+        {
+            PrevPageButton.IsEnabled = false;
+            NextPageButton.IsEnabled = false;
+            return;
+        }
+
+        int pageSize = GetSelectedPageSize();
+        int totalPages = _totalRows > 0 ? (int)Math.Ceiling((double)_totalRows / pageSize) : 1;
+        PrevPageButton.IsEnabled = _currentPage > 1;
+        NextPageButton.IsEnabled = _currentPage < totalPages;
+    }
+
+    private void OnExportResultsCsvClick(object sender, RoutedEventArgs e)
+    {
+        if (_lastQueryData == null || _lastQueryData.Columns.Count == 0)
+        {
+            QueryMetricsText.Text = "Execute uma consulta antes de exportar CSV.";
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Filter = "CSV (*.csv)|*.csv",
+            FileName = string.IsNullOrWhiteSpace(_activeBrowseTable) ? "consulta.csv" : $"{_activeBrowseTable}.csv"
         };
-    }
-
-    // ==================== NODE DRAGGING (ZOOM-AWARE) ====================
-
-    private void OnNodeMouseDown(object sender, MouseButtonEventArgs e)
-    {
-        if (_spacePressed)
+        if (dialog.ShowDialog() != true)
             return;
 
-        if (sender is Border { Tag: string tableName } border)
+        var sb = new StringBuilder();
+        sb.AppendLine(string.Join(";", _lastQueryData.Columns.Cast<DataColumn>().Select(c => EscapeCsv(c.ColumnName))));
+        foreach (DataRow row in _lastQueryData.Rows)
         {
-            _draggingNode = border;
-            _dragStartMouseWorld = ScreenToWorld(e.GetPosition(DiagramViewport));
-            _dragStartNode = _nodePositions[tableName];
-            Panel.SetZIndex(border, ++_topZIndex);
-            border.CaptureMouse();
-            e.Handled = true;
+            sb.AppendLine(string.Join(";", row.ItemArray.Select(v => EscapeCsv(v?.ToString() ?? string.Empty))));
         }
+
+        File.WriteAllText(dialog.FileName, sb.ToString(), Encoding.UTF8);
+        QueryMetricsText.Text = "CSV exportado: " + dialog.FileName;
     }
 
-    private void OnNodeMouseMove(object sender, MouseEventArgs e)
+    private static string EscapeCsv(string val)
     {
-        if (_draggingNode != null && e.LeftButton == MouseButtonState.Pressed && _draggingNode.Tag is string tableName)
-        {
-            Point currentWorld = ScreenToWorld(e.GetPosition(DiagramViewport));
-            double dx = currentWorld.X - _dragStartMouseWorld.X;
-            double dy = currentWorld.Y - _dragStartMouseWorld.Y;
-
-            var newPos = new Point(_dragStartNode.X + dx, _dragStartNode.Y + dy);
-            _nodePositions[tableName] = newPos;
-            Canvas.SetLeft(_draggingNode, newPos.X);
-            Canvas.SetTop(_draggingNode, newPos.Y);
-            UpdateConnectorsForTable(tableName);
-            e.Handled = true;
-        }
+        if (val.Contains(';') || val.Contains('"') || val.Contains('\n') || val.Contains('\r'))
+            return "\"" + val.Replace("\"", "\"\"") + "\"";
+        return val;
     }
 
-    private void OnNodeMouseUp(object sender, MouseButtonEventArgs e)
-    {
-        if (_draggingNode != null)
-        {
-            _draggingNode.ReleaseMouseCapture();
-            _draggingNode = null;
-            e.Handled = true;
-        }
-    }
-
-    // ==================== SMOOTH PAN & ZOOM ====================
-
-    private Point ScreenToWorld(Point screenPos)
-    {
-        return new Point(
-            (screenPos.X - _panTransform.X) / _zoomLevel,
-            (screenPos.Y - _panTransform.Y) / _zoomLevel);
-    }
-
-    private void ZoomAtPoint(double factor, Point viewportPoint)
-    {
-        double oldZoom = _zoomLevel;
-        double newZoom = Math.Clamp(oldZoom * factor, 0.15, 3.0);
-        if (Math.Abs(newZoom - oldZoom) < 0.0001)
-            return;
-
-        double worldX = (viewportPoint.X - _panTransform.X) / oldZoom;
-        double worldY = (viewportPoint.Y - _panTransform.Y) / oldZoom;
-
-        _zoomLevel = newZoom;
-        _zoomTransform.ScaleX = _zoomLevel;
-        _zoomTransform.ScaleY = _zoomLevel;
-
-        _panTransform.X = viewportPoint.X - worldX * _zoomLevel;
-        _panTransform.Y = viewportPoint.Y - worldY * _zoomLevel;
-
-        ZoomText.Text = $"{(int)Math.Round(_zoomLevel * 100)}%";
-    }
-
-    private void OnDiagramMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        e.Handled = true;
-        double factor = e.Delta > 0 ? 1.12 : 1.0 / 1.12;
-        ZoomAtPoint(factor, e.GetPosition(DiagramViewport));
-    }
-
-    private void OnDiagramMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (_draggingNode != null)
-            return;
-
-        BeginPan(e.GetPosition(DiagramViewport));
-        e.Handled = true;
-    }
-
-    private void OnDiagramMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
-    {
-        if (_isPanning)
-        {
-            EndPan();
-            e.Handled = true;
-        }
-    }
-
-    private void OnDiagramMouseDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ChangedButton is MouseButton.Middle or MouseButton.Right)
-        {
-            BeginPan(e.GetPosition(DiagramViewport));
-            e.Handled = true;
-        }
-    }
-
-    private void OnDiagramMouseUp(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ChangedButton is MouseButton.Middle or MouseButton.Right)
-        {
-            EndPan();
-            e.Handled = true;
-        }
-    }
-
-    private void OnDiagramMouseMove(object sender, MouseEventArgs e)
-    {
-        if (_isPanning)
-        {
-            Point current = e.GetPosition(DiagramViewport);
-            _panTransform.X = _panStartX + (current.X - _panStartScreen.X);
-            _panTransform.Y = _panStartY + (current.Y - _panStartScreen.Y);
-        }
-    }
-
-    private void BeginPan(Point screenPos)
-    {
-        _isPanning = true;
-        _panStartScreen = screenPos;
-        _panStartX = _panTransform.X;
-        _panStartY = _panTransform.Y;
-        DiagramViewport.CaptureMouse();
-        Cursor = Cursors.SizeAll;
-    }
-
-    private void EndPan()
-    {
-        if (_isPanning)
-        {
-            _isPanning = false;
-            DiagramViewport.ReleaseMouseCapture();
-            Cursor = _spacePressed ? Cursors.SizeAll : Cursors.Arrow;
-        }
-    }
+    // ==================== NAVIGATION & TOOLBAR ====================
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Space && Keyboard.FocusedElement is not TextBox and not PasswordBox)
-        {
-            _spacePressed = true;
-            Cursor = Cursors.SizeAll;
-        }
+            SchemaCanvas.SetSpacePressed(true);
     }
 
     private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Space)
-        {
-            _spacePressed = false;
-            if (!_isPanning)
-                Cursor = Cursors.Arrow;
-        }
+            SchemaCanvas.SetSpacePressed(false);
     }
 
-    private void OnZoomInClick(object sender, RoutedEventArgs e)
-    {
-        ZoomAtPoint(1.2, new Point(DiagramViewport.ActualWidth / 2.0, DiagramViewport.ActualHeight / 2.0));
-    }
-
-    private void OnZoomOutClick(object sender, RoutedEventArgs e)
-    {
-        ZoomAtPoint(1.0 / 1.2, new Point(DiagramViewport.ActualWidth / 2.0, DiagramViewport.ActualHeight / 2.0));
-    }
-
-    private void OnFitToViewClick(object sender, RoutedEventArgs e)
-    {
-        FitToView();
-    }
-
-    private void FitToView()
-    {
-        if (_nodeBorders.Count == 0 || DiagramViewport.ActualWidth <= 0 || DiagramViewport.ActualHeight <= 0)
-            return;
-
-        double minX = double.MaxValue, minY = double.MaxValue;
-        double maxX = double.MinValue, maxY = double.MinValue;
-
-        foreach (var node in _nodeBorders.Values)
-        {
-            double x = Canvas.GetLeft(node);
-            double y = Canvas.GetTop(node);
-            minX = Math.Min(minX, x);
-            minY = Math.Min(minY, y);
-            maxX = Math.Max(maxX, x + node.Width);
-            maxY = Math.Max(maxY, y + node.Height);
-        }
-
-        double contentW = Math.Max(100, maxX - minX);
-        double contentH = Math.Max(100, maxY - minY);
-        double padding = 48.0;
-
-        double scaleX = (DiagramViewport.ActualWidth - padding * 2) / contentW;
-        double scaleY = (DiagramViewport.ActualHeight - padding * 2) / contentH;
-        _zoomLevel = Math.Clamp(Math.Min(scaleX, scaleY), 0.15, 1.2);
-
-        _zoomTransform.ScaleX = _zoomLevel;
-        _zoomTransform.ScaleY = _zoomLevel;
-
-        _panTransform.X = (DiagramViewport.ActualWidth - contentW * _zoomLevel) / 2.0 - minX * _zoomLevel;
-        _panTransform.Y = (DiagramViewport.ActualHeight - contentH * _zoomLevel) / 2.0 - minY * _zoomLevel;
-
-        ZoomText.Text = $"{(int)Math.Round(_zoomLevel * 100)}%";
-    }
-
-    private void OnResetViewClick(object sender, RoutedEventArgs e)
-    {
-        _zoomLevel = 1.0;
-        _zoomTransform.ScaleX = 1.0;
-        _zoomTransform.ScaleY = 1.0;
-        _panTransform.X = 0.0;
-        _panTransform.Y = 0.0;
-        ZoomText.Text = "100%";
-    }
-
-    // ==================== SEARCH, FILTER & SELECTION ====================
+    private void OnZoomInClick(object sender, RoutedEventArgs e) => SchemaCanvas.ZoomIn();
+    private void OnZoomOutClick(object sender, RoutedEventArgs e) => SchemaCanvas.ZoomOut();
+    private void OnFitToViewClick(object sender, RoutedEventArgs e) => SchemaCanvas.FitToView();
+    private void OnResetViewClick(object sender, RoutedEventArgs e) => SchemaCanvas.ResetView();
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
     {
-        string term = SearchTextBox.Text.Trim();
-        foreach (var table in _lastTables)
-        {
-            if (_nodeBorders.TryGetValue(table.Name, out var border))
-            {
-                bool match = string.IsNullOrWhiteSpace(term)
-                    || table.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || table.Columns.Any(c => c.Name.Contains(term, StringComparison.OrdinalIgnoreCase));
-
-                border.Opacity = match ? 1.0 : 0.22;
-                border.BorderBrush = match && !string.IsNullOrWhiteSpace(term)
-                    ? new SolidColorBrush(Color.FromRgb(59, 130, 246))
-                    : new SolidColorBrush(Color.FromRgb(55, 65, 81));
-            }
-        }
+        SchemaCanvas.SetSearchTerm(SearchTextBox.Text);
     }
 
     private void OnClearClick(object sender, RoutedEventArgs e)
     {
         UmlOutputTextBox.Clear();
         SearchTextBox.Text = string.Empty;
-        NodeCanvas.Children.Clear();
-        ConnectorCanvas.Children.Clear();
+        SchemaCanvas.ClearAll();
         _lastUmlCode = null;
         _lastTables.Clear();
         _allTables.Clear();
-        _nodeBorders.Clear();
-        _columnYOffsets.Clear();
-        _connectors.Clear();
-        _nodePositions.Clear();
         _selectedTableNames.Clear();
         TableSelectionPanel.Children.Clear();
+        QueryTableComboBox.Items.Clear();
+        QueryResultsGrid.ItemsSource = null;
+        _lastQueryData = null;
         TableSelectionSummaryText.Text = "Tabelas: 0/0";
-        OnResetViewClick(sender, e);
+        SchemaCanvas.ResetView();
         StatusText.Text = "Saída limpa.";
         StatusBadgeText.Text = "Pronto";
     }
@@ -825,12 +464,13 @@ public partial class MainWindow : Window
             StatusText.Text = "Gere o mapa antes de auto-organizar.";
             return;
         }
-        _nodePositions.Clear();
         _lastTables = BuildSelectedTables();
-        RenderSchemaMap(_lastTables);
-        FitToView();
+        SchemaCanvas.SetTables(_lastTables, resetPositions: true);
+        SchemaCanvas.FitToView();
         StatusText.Text = "Mapa auto-organizado.";
     }
+
+    // ==================== TABLE SELECTION SIDEBAR ====================
 
     private void InitializeOrKeepSelection()
     {
@@ -989,8 +629,8 @@ public partial class MainWindow : Window
         var umlGen = new PlantUmlGenerator();
         _lastUmlCode = umlGen.Generate(_lastTables);
         UmlOutputTextBox.Text = _lastUmlCode;
-        RenderSchemaMap(_lastTables);
-        StatusText.Text = $"Renderizando {_selectedTableNames.Count} tabela(s) e {_connectors.Count} relacionamento(s).";
+        SchemaCanvas.SetTables(_lastTables);
+        StatusText.Text = $"Renderizando {_selectedTableNames.Count} tabela(s) e {SchemaCanvas.EdgeCount} relacionamento(s).";
     }
 
     // ==================== DIAGRAM EXPORTS ====================
@@ -1050,7 +690,7 @@ public partial class MainWindow : Window
 
     private void OnExportSvgClick(object sender, RoutedEventArgs e)
     {
-        if (_lastTables.Count == 0 || _nodeBorders.Count == 0)
+        if (_lastTables.Count == 0 || SchemaCanvas.GetNodes().Count == 0)
         {
             StatusText.Text = "Gere um mapa antes de exportar.";
             return;
@@ -1068,6 +708,7 @@ public partial class MainWindow : Window
         var sb = new StringBuilder();
         int nextId = 2;
         var ids = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var nodes = SchemaCanvas.GetNodes();
 
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
         sb.AppendLine("<mxfile host=\"app.diagrams.net\" agent=\"dbMapper\" version=\"24.7.17\">");
@@ -1079,11 +720,9 @@ public partial class MainWindow : Window
 
         foreach (var table in _lastTables)
         {
-            if (!_nodeBorders.TryGetValue(table.Name, out var node))
+            if (!nodes.TryGetValue(table.Name, out var node))
                 continue;
 
-            double x = Canvas.GetLeft(node);
-            double y = Canvas.GetTop(node);
             var lines = new List<string> { table.Name };
             lines.AddRange(table.Columns.Select(c =>
             {
@@ -1094,16 +733,22 @@ public partial class MainWindow : Window
 
             ids[table.Name] = nextId;
             sb.AppendLine($"        <mxCell id=\"{nextId}\" value=\"{EscapeXml(string.Join("&#xa;", lines))}\" style=\"rounded=1;whiteSpace=wrap;html=1;fillColor=#111827;strokeColor=#3B82F6;fontColor=#E5E7EB;align=left;verticalAlign=top;spacing=8;fontFamily=Consolas;fontSize=12;\" vertex=\"1\" parent=\"1\">");
-            sb.AppendLine($"          <mxGeometry x=\"{x:F2}\" y=\"{y:F2}\" width=\"{node.Width:F2}\" height=\"{node.Height:F2}\" as=\"geometry\" />");
+            sb.AppendLine($"          <mxGeometry x=\"{node.X:F2}\" y=\"{node.Y:F2}\" width=\"{node.Width:F2}\" height=\"{node.Height:F2}\" as=\"geometry\" />");
             sb.AppendLine("        </mxCell>");
             nextId++;
         }
 
-        foreach (var c in _connectors)
+        foreach (var table in _lastTables)
         {
-            if (ids.TryGetValue(c.FromTable, out int src) && ids.TryGetValue(c.ToTable, out int dst))
+            if (!ids.TryGetValue(table.Name, out int src))
+                continue;
+
+            foreach (var fk in table.ForeignKeys)
             {
-                string label = EscapeXml($"{c.FromColumn} → {c.ToColumn}");
+                if (!ids.TryGetValue(fk.ReferencedTable, out int dst))
+                    continue;
+
+                string label = EscapeXml($"{fk.ColumnName} → {fk.ReferencedColumn}");
                 sb.AppendLine($"        <mxCell id=\"{nextId}\" value=\"{label}\" style=\"edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#60A5FA;fontColor=#93C5FD;fontSize=10;endArrow=block;endFill=1;\" edge=\"1\" source=\"{src}\" target=\"{dst}\" parent=\"1\">");
                 sb.AppendLine("          <mxGeometry relative=\"1\" as=\"geometry\" />");
                 sb.AppendLine("        </mxCell>");
