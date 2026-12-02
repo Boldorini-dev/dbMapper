@@ -48,7 +48,7 @@ public class DbSchemaReader
 
     private List<TableInfo> GetPostgresTables()
     {
-        var tables = new List<TableInfo>();
+        var tableMap = new Dictionary<string, TableInfo>(StringComparer.OrdinalIgnoreCase);
         using var conn = new NpgsqlConnection(_connectionString);
         conn.Open();
 
@@ -57,25 +57,31 @@ public class DbSchemaReader
         using (var reader = cmd.ExecuteReader())
         {
             while (reader.Read())
-                tables.Add(new TableInfo { Name = reader.GetString(0) });
+            {
+                string name = reader.GetString(0);
+                tableMap[name] = new TableInfo { Name = name };
+            }
         }
 
-        foreach (var table in tables)
+        // Single query for all columns (eliminates N+1)
+        using (var cmd = new NpgsqlCommand(
+            @"SELECT table_name, column_name, data_type
+              FROM information_schema.columns
+              WHERE table_schema = 'public'
+              ORDER BY table_name, ordinal_position;", conn))
+        using (var reader = cmd.ExecuteReader())
         {
-            using var cmd = new NpgsqlCommand(
-                @"SELECT column_name, data_type
-                  FROM information_schema.columns
-                  WHERE table_schema = 'public' AND table_name = @table
-                  ORDER BY ordinal_position;", conn);
-            cmd.Parameters.AddWithValue("table", table.Name);
-            using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                table.Columns.Add(new ColumnInfo
+                string tName = reader.GetString(0);
+                if (tableMap.TryGetValue(tName, out var table))
                 {
-                    Name = reader.GetString(0),
-                    DataType = reader.GetString(1)
-                });
+                    table.Columns.Add(new ColumnInfo
+                    {
+                        Name = reader.GetString(1),
+                        DataType = reader.GetString(2)
+                    });
+                }
             }
         }
 
@@ -115,13 +121,14 @@ public class DbSchemaReader
                 foreignKeys.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
         }
 
+        var tables = tableMap.Values.ToList();
         ApplyKeys(tables, primaryKeys, foreignKeys);
         return tables;
     }
 
     private List<TableInfo> GetMySqlTables()
     {
-        var tables = new List<TableInfo>();
+        var tableMap = new Dictionary<string, TableInfo>(StringComparer.OrdinalIgnoreCase);
         using var conn = new MySqlConnection(_connectionString);
         conn.Open();
 
@@ -130,25 +137,31 @@ public class DbSchemaReader
         using (var reader = cmd.ExecuteReader())
         {
             while (reader.Read())
-                tables.Add(new TableInfo { Name = reader.GetString(0) });
+            {
+                string name = reader.GetString(0);
+                tableMap[name] = new TableInfo { Name = name };
+            }
         }
 
-        foreach (var table in tables)
+        // Single query for all columns
+        using (var cmd = new MySqlCommand(
+            @"SELECT table_name, column_name, column_type
+              FROM information_schema.columns
+              WHERE table_schema = DATABASE()
+              ORDER BY table_name, ordinal_position;", conn))
+        using (var reader = cmd.ExecuteReader())
         {
-            using var cmd = new MySqlCommand(
-                @"SELECT column_name, column_type
-                  FROM information_schema.columns
-                  WHERE table_schema = DATABASE() AND table_name = @table
-                  ORDER BY ordinal_position;", conn);
-            cmd.Parameters.AddWithValue("@table", table.Name);
-            using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                table.Columns.Add(new ColumnInfo
+                string tName = reader.GetString(0);
+                if (tableMap.TryGetValue(tName, out var table))
                 {
-                    Name = reader.GetString(0),
-                    DataType = reader.GetString(1)
-                });
+                    table.Columns.Add(new ColumnInfo
+                    {
+                        Name = reader.GetString(1),
+                        DataType = reader.GetString(2)
+                    });
+                }
             }
         }
 
@@ -174,13 +187,14 @@ public class DbSchemaReader
                 foreignKeys.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
         }
 
+        var tables = tableMap.Values.ToList();
         ApplyKeys(tables, primaryKeys, foreignKeys);
         return tables;
     }
 
     private List<TableInfo> GetSqlServerTables()
     {
-        var tables = new List<TableInfo>();
+        var tableMap = new Dictionary<string, TableInfo>(StringComparer.OrdinalIgnoreCase);
         using var conn = new SqlConnection(_connectionString);
         conn.Open();
 
@@ -189,25 +203,30 @@ public class DbSchemaReader
         using (var reader = cmd.ExecuteReader())
         {
             while (reader.Read())
-                tables.Add(new TableInfo { Name = reader.GetString(0) });
+            {
+                string name = reader.GetString(0);
+                tableMap[name] = new TableInfo { Name = name };
+            }
         }
 
-        foreach (var table in tables)
+        // Single query for all columns
+        using (var cmd = new SqlCommand(
+            @"SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
+              FROM INFORMATION_SCHEMA.COLUMNS
+              ORDER BY TABLE_NAME, ORDINAL_POSITION;", conn))
+        using (var reader = cmd.ExecuteReader())
         {
-            using var cmd = new SqlCommand(
-                @"SELECT COLUMN_NAME, DATA_TYPE
-                  FROM INFORMATION_SCHEMA.COLUMNS
-                  WHERE TABLE_NAME = @table
-                  ORDER BY ORDINAL_POSITION;", conn);
-            cmd.Parameters.AddWithValue("@table", table.Name);
-            using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                table.Columns.Add(new ColumnInfo
+                string tName = reader.GetString(0);
+                if (tableMap.TryGetValue(tName, out var table))
                 {
-                    Name = reader.GetString(0),
-                    DataType = reader.GetString(1)
-                });
+                    table.Columns.Add(new ColumnInfo
+                    {
+                        Name = reader.GetString(1),
+                        DataType = reader.GetString(2)
+                    });
+                }
             }
         }
 
@@ -242,6 +261,7 @@ public class DbSchemaReader
                 foreignKeys.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
         }
 
+        var tables = tableMap.Values.ToList();
         ApplyKeys(tables, primaryKeys, foreignKeys);
         return tables;
     }
@@ -317,12 +337,15 @@ public class DbSchemaReader
         Dictionary<string, HashSet<string>> primaryKeys,
         List<(string Table, string Column, string RefTable, string RefColumn)> foreignKeys)
     {
+        var fkByTable = foreignKeys
+            .GroupBy(fk => fk.Table, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
         foreach (var table in tables)
         {
             primaryKeys.TryGetValue(table.Name, out var pkSet);
-            var fksForTable = foreignKeys
-                .Where(fk => string.Equals(fk.Table, table.Name, StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            fkByTable.TryGetValue(table.Name, out var fksForTable);
+            fksForTable ??= new List<(string Table, string Column, string RefTable, string RefColumn)>();
 
             table.ForeignKeys = fksForTable.Select(fk => new ForeignKeyInfo
             {
@@ -331,13 +354,16 @@ public class DbSchemaReader
                 ReferencedColumn = fk.RefColumn
             }).ToList();
 
+            var fkByCol = fksForTable
+                .GroupBy(x => x.Column, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
             foreach (var col in table.Columns)
             {
                 if (pkSet != null && pkSet.Contains(col.Name))
                     col.IsPrimaryKey = true;
 
-                var fk = fksForTable.FirstOrDefault(x => string.Equals(x.Column, col.Name, StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(fk.Column))
+                if (fkByCol.TryGetValue(col.Name, out var fk))
                 {
                     col.IsForeignKey = true;
                     col.ReferencesTable = fk.RefTable;
